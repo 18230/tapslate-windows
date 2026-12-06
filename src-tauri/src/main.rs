@@ -1,4 +1,4 @@
-//! Tapslate Desktop: tray app, global shortcut, frozen-screen region selection, in-place translation.
+//! Tapslate for Windows: tray app, global shortcut, frozen-screen region selection, in-place translation.
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 mod i18n;
 mod settings;
@@ -42,34 +42,8 @@ fn png_fast(img: &RgbaImage) -> Vec<u8> {
     out
 }
 
-#[cfg(target_os = "macos")]
-mod mac {
-    #[link(name = "CoreGraphics", kind = "framework")]
-    extern "C" { fn CGPreflightScreenCaptureAccess() -> bool; fn CGRequestScreenCaptureAccess() -> bool; }
-    pub fn has_capture_access() -> bool { unsafe { CGPreflightScreenCaptureAccess() } }
-    pub fn request_capture_access() -> bool { unsafe { CGRequestScreenCaptureAccess() } }
-    /// Raises a window above the menu bar and the Dock (screen-saver level), on every Space.
-    pub fn raise(w: &tauri::WebviewWindow) {
-        use objc2::runtime::AnyObject;
-        if let Ok(ns) = w.ns_window() {
-            let ns = ns as *mut AnyObject;
-            unsafe {
-                let _: () = objc2::msg_send![ns, setLevel: 1000isize];
-                // canJoinAllSpaces | stationary | fullScreenAuxiliary
-                let _: () = objc2::msg_send![ns, setCollectionBehavior: (1usize << 0) | (1usize << 4) | (1usize << 8)];
-            }
-        }
-    }
-}
-
 /// Hands freed heap pages back to the OS (the allocator keeps them cached otherwise).
 fn trim_memory() {
-    #[cfg(target_os = "macos")]
-    {
-        extern "C" { fn malloc_zone_pressure_relief(zone: *mut std::ffi::c_void, goal: usize) -> usize; }
-        unsafe { malloc_zone_pressure_relief(std::ptr::null_mut(), 0); }
-    }
-    #[cfg(windows)]
     {
         #[link(name = "kernel32")]
         extern "system" {
@@ -97,13 +71,6 @@ fn close_overlays(app: &AppHandle) {
 fn start_capture(app: &AppHandle) {
     let st = app.state::<AppState>();
     if st.open.swap(true, Ordering::Relaxed) { close_overlays(app); return; }
-    #[cfg(target_os = "macos")]
-    if !mac::has_capture_access() {
-        mac::request_capture_access();
-        st.open.store(false, Ordering::Relaxed);
-        open_settings(app, true);
-        return;
-    }
     // Load the OCR models while the user drags a region (they are dropped again after an idle minute).
     { let ocr = st.ocr.clone(); std::thread::spawn(move || { let _ = ocr.warm(); }); }
     let app = app.clone();
@@ -118,7 +85,7 @@ fn start_capture(app: &AppHandle) {
             }
         }
         if caps.is_empty() {
-            // Nothing could be read (Windows secure desktop / UAC prompt, protected content, a lost permission):
+            // Nothing could be read (secure desktop / UAC prompt, lock screen, protected content):
             // say so in Settings instead of failing silently.
             app.state::<AppState>().open.store(false, Ordering::Relaxed);
             eprintln!("[cap] no display could be captured ({} monitors)", monitors.len());
@@ -138,7 +105,7 @@ fn start_capture(app: &AppHandle) {
         let _ = app.run_on_main_thread(move || {
             let tmons = a2.available_monitors().unwrap_or_default();
             for (i, (x, y, pw, ph)) in origins.iter().enumerate() {
-                // Match the captured display to a window-system monitor (xcap reports points on macOS, pixels on Windows).
+                // Match the captured display to a window-system monitor (xcap reports physical pixels; Tauri positions are physical too, per-monitor DPI aware).
                 let m = tmons.iter().min_by_key(|m| {
                     let s = m.scale_factor(); let p = m.position();
                     let lx = (p.x as f64 / s) as i32; let ly = (p.y as f64 / s) as i32;
@@ -150,23 +117,22 @@ fn start_capture(app: &AppHandle) {
                     .decorations(false).transparent(true).resizable(false).always_on_top(true).skip_taskbar(true).shadow(false)
                     .visible(false).focused(true).title("Tapslate");
                 if let Ok(w) = b.build() {
-                    // Size first: macOS keeps a window's bottom edge when it is resized.
+                    // Size first, then position.
                     let _ = w.set_size(size); let _ = w.set_position(pos);
                     eprintln!("[cap] window {i}: outer={:?} inner={:?}", w.outer_position(), w.inner_size());
-                    #[cfg(target_os = "macos")] mac::raise(&w);
                 }
             }
         });
     });
 }
 
-fn open_settings(app: &AppHandle, perm: bool) {
-    if let Some(w) = app.get_webview_window("settings") { let _ = w.show(); let _ = w.set_focus(); return; }
-    let url = if perm { "settings.html?perm=1" } else { "settings.html" };
+fn open_settings(app: &AppHandle) {
+    if let Some(w) = app.get_webview_window("settings") { let _ = w.unminimize(); let _ = w.show(); let _ = w.set_focus(); return; }
+    let url = "settings.html";
     let loc = i18n::resolve(&app.state::<AppState>().settings.lock().unwrap().ui_lang);
     let _ = WebviewWindowBuilder::new(app, "settings", WebviewUrl::App(url.into()))
         .title(if loc.starts_with("zh") { "Tapslate 设置" } else { "Tapslate Settings" })
-        .inner_size(520.0, 640.0).resizable(false).center().focused(true).build()
+        .inner_size(520.0, 700.0).resizable(false).maximizable(false).center().focused(true).build()
         .map(|w| { let _ = w.set_focus(); });
 }
 
@@ -175,7 +141,7 @@ fn capture_failed(app: &AppHandle) {
     let loc = i18n::resolve(&app.state::<AppState>().settings.lock().unwrap().ui_lang);
     let _ = WebviewWindowBuilder::new(app, "settings", WebviewUrl::App("settings.html?capfail=1".into()))
         .title(if loc.starts_with("zh") { "Tapslate 设置" } else { "Tapslate Settings" })
-        .inner_size(520.0, 640.0).resizable(false).center().focused(true).build();
+        .inner_size(520.0, 700.0).resizable(false).maximizable(false).center().focused(true).build();
 }
 
 // ---------------- commands ----------------
@@ -183,7 +149,6 @@ fn capture_failed(app: &AppHandle) {
 #[tauri::command]
 fn overlay_ready(window: tauri::WebviewWindow) {
     let _ = window.show(); let _ = window.set_focus();
-    #[cfg(target_os = "macos")] mac::raise(&window);
 }
 
 /// Shrinks the overlay to the result frame: (x, y, w, h) in CSS px relative to the overlay's current origin.
@@ -279,24 +244,7 @@ fn save_settings(app: AppHandle, settings: Settings) -> Result<(), String> {
 }
 
 #[tauri::command]
-fn show_settings(app: AppHandle) { close_overlays(&app); open_settings(&app, false); }
-
-/// Asks macOS for Screen Recording (this is what adds Tapslate to the Privacy list), then opens that pane.
-#[tauri::command]
-fn open_capture_settings() {
-    #[cfg(target_os = "macos")]
-    {
-        if !mac::has_capture_access() { mac::request_capture_access(); }
-        let _ = std::process::Command::new("open").arg("x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture").spawn();
-    }
-}
-
-/// Whether the screen can be read (always true off macOS). A fresh grant often reads false until a restart.
-#[tauri::command]
-fn capture_status() -> bool {
-    #[cfg(target_os = "macos")] { mac::has_capture_access() }
-    #[cfg(not(target_os = "macos"))] { true }
-}
+fn show_settings(app: AppHandle) { close_overlays(&app); open_settings(&app); }
 
 #[tauri::command]
 fn restart_app(app: AppHandle) { app.restart(); }
@@ -328,14 +276,11 @@ fn models_dir(app: &AppHandle) -> PathBuf {
 }
 
 fn main() {
-    #[allow(unused_mut)]
-    let mut builder = tauri::Builder::default();
-    // Windows / Linux: launching Tapslate again (Start menu, desktop shortcut) focuses the running copy's Settings.
-    #[cfg(not(target_os = "macos"))]
-    { builder = builder.plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| open_settings(app, false))); }
-    builder
+    tauri::Builder::default()
+        // Launching Tapslate again (Start menu, desktop shortcut) focuses the running copy's Settings.
+        .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| open_settings(app)))
         // Optional launch at login (toggle in Settings); a login launch passes --autostart and stays in the tray.
-        .plugin(tauri_plugin_autostart::init(tauri_plugin_autostart::MacosLauncher::LaunchAgent, Some(vec!["--autostart"])))
+        .plugin(tauri_plugin_autostart::init(tauri_plugin_autostart::MacosLauncher::LaunchAgent /* ignored on Windows: uses the Run registry key */, Some(vec!["--autostart"])))
         .plugin(tauri_plugin_clipboard_manager::init())
         .plugin(tauri_plugin_global_shortcut::Builder::new().with_handler(|app, _sc, ev| {
             if ev.state == ShortcutState::Pressed { start_capture(app); }
@@ -351,9 +296,8 @@ fn main() {
                 None => tauri::http::Response::builder().status(404).body(vec![]).unwrap(),
             }
         })
-        .invoke_handler(tauri::generate_handler![log, overlay_ready, set_frame, close_all, cancel_job, focus_display, translate, copy_text, get_settings, get_locale, save_settings, open_capture_settings, show_settings, capture_status, restart_app, get_autostart, set_autostart])
+        .invoke_handler(tauri::generate_handler![log, overlay_ready, set_frame, close_all, cancel_job, focus_display, translate, copy_text, get_settings, get_locale, save_settings, show_settings, restart_app, get_autostart, set_autostart])
         .setup(|app| {
-            // macOS keeps the regular Dock icon: clicking it (or opening the app again) shows Settings (RunEvent::Reopen).
             let settings_path = app.path().app_config_dir()?.join("settings.json");
             let settings = Settings::load(&settings_path);
             let ocr = Arc::new(Ocr::new(Models::small(&models_dir(app.handle()))));
@@ -370,37 +314,25 @@ fn main() {
                 }
             });
             TrayIconBuilder::with_id("main")
-                // macOS: monochrome template glyph for the menu bar; Windows/Linux: the colour app icon (a black glyph vanishes on a dark taskbar).
-                .icon(tauri::image::Image::from_bytes(if cfg!(target_os = "macos") { include_bytes!("../icons/tray@2x.png") as &[u8] } else { include_bytes!("../icons/64x64.png") as &[u8] })?)
-                .icon_as_template(cfg!(target_os = "macos")).tooltip("Tapslate").show_menu_on_left_click(cfg!(target_os = "macos"))
-                // Windows / Linux: left click opens Settings, the menu stays on right click. macOS: menu-bar convention (menu on click).
+                // The colour app icon (a black glyph vanishes on a dark taskbar).
+                .icon(tauri::image::Image::from_bytes(include_bytes!("../icons/64x64.png"))?)
+                .tooltip("Tapslate").show_menu_on_left_click(false)
+                // Left click opens Settings; the menu stays on right click.
                 .on_tray_icon_event(|tray, ev| {
-                    if cfg!(target_os = "macos") { return; }
-                    if let TrayIconEvent::Click { button: MouseButton::Left, button_state: MouseButtonState::Up, .. } = ev { open_settings(tray.app_handle(), false); }
+                    if let TrayIconEvent::Click { button: MouseButton::Left, button_state: MouseButtonState::Up, .. } = ev { open_settings(tray.app_handle()); }
                 })
                 .on_menu_event(|app, ev| match ev.id().as_ref() {
-                    "translate" => start_capture(app), "settings" => open_settings(app, false), "quit" => app.exit(0), _ => {}
+                    "translate" => start_capture(app), "settings" => open_settings(app), "quit" => app.exit(0), _ => {}
                 })
                 .build(app)?;
             build_tray_menu(app.handle())?;
             if let Err(e) = app.global_shortcut().register(shortcut.as_str()) { eprintln!("shortcut {shortcut}: {e}"); }
-            // Launching the app (Dock, Launchpad, Finder, Start menu) always shows Settings; closing it leaves the tray app running.
-            // macOS lists an app under Privacy → Screen Recording only after it asks: ask once at launch when missing.
-            #[cfg(target_os = "macos")]
-            let perm = if mac::has_capture_access() { false } else { mac::request_capture_access(); true };
-            #[cfg(not(target_os = "macos"))]
-            let perm = false;
-            let at_login = std::env::args().any(|a| a == "--autostart");
-            if perm || !at_login { open_settings(app.handle(), perm); }
+            // Launching the app (Start menu, desktop shortcut) shows Settings; closing it leaves the tray app running.
+            // A launch at login (--autostart) stays in the tray.
+            if !std::env::args().any(|a| a == "--autostart") { open_settings(app.handle()); }
             Ok(())
         })
         .build(tauri::generate_context!())
         .expect("tauri app")
-        .run(|_app, ev| match ev {
-            tauri::RunEvent::ExitRequested { api, code, .. } => { if code.is_none() { api.prevent_exit(); } }
-            // Dock icon click / `open -a Tapslate` while running.
-            #[cfg(target_os = "macos")]
-            tauri::RunEvent::Reopen { .. } => open_settings(_app, false),
-            _ => {}
-        });
+        .run(|_app, ev| { if let tauri::RunEvent::ExitRequested { api, code, .. } = ev { if code.is_none() { api.prevent_exit(); } } });
 }

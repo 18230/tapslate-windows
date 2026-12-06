@@ -4645,25 +4645,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "tapslate"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "objc2",
- "serde",
- "serde_json",
- "sys-locale",
- "tapslate-core",
- "tauri",
- "tauri-build",
- "tauri-plugin-autostart",
- "tauri-plugin-clipboard-manager",
- "tauri-plugin-global-shortcut",
- "tauri-plugin-single-instance",
- "xcap",
-]
-
-[[package]]
 name = "tapslate-cli"
 version = "0.1.0"
 dependencies = [
@@ -4686,6 +4667,24 @@ dependencies = [
  "serde_json",
  "unicode-general-category",
  "ureq",
+]
+
+[[package]]
+name = "tapslate-windows"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "serde",
+ "serde_json",
+ "sys-locale",
+ "tapslate-core",
+ "tauri",
+ "tauri-build",
+ "tauri-plugin-autostart",
+ "tauri-plugin-clipboard-manager",
+ "tauri-plugin-global-shortcut",
+ "tauri-plugin-single-instance",
+ "xcap",
 ]
 
 [[package]]
