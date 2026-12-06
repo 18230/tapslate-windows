@@ -33,6 +33,19 @@ static FONTS: Lazy<Mutex<Fonts>> = Lazy::new(|| {
 
 pub fn warm() { let _ = FONTS.lock().unwrap().families.len(); }
 
+/// Clears rasterized glyph caches so long-running tray processes do not retain glyph bitmaps indefinitely.
+pub fn trim_cache() {
+    let mut g = FONTS.lock().unwrap();
+    g.cache.image_cache.clear();
+    g.cache.image_cache.shrink_to_fit();
+    g.cache.outline_command_cache.clear();
+    g.cache.outline_command_cache.shrink_to_fit();
+    drop(g);
+    let mut ib = INK_BOUNDS_CACHE.lock().unwrap();
+    ib.clear();
+    ib.shrink_to_fit();
+}
+
 fn pick(f: &Fonts, cands: &[&'static str]) -> Option<&'static str> { cands.iter().copied().find(|c| f.families.iter().any(|x| x == c)) }
 
 /// Font family for a piece of text, by its dominant script (target language decides CJK flavour).
@@ -116,8 +129,17 @@ pub fn measure(text: &str, lang: &str, size: f32, bold: bool) -> f32 {
     layout(text, lang, 1.0e6, size, size * NATURAL, Al::Left, bold).max_line()
 }
 
+static INK_BOUNDS_CACHE: Lazy<Mutex<std::collections::HashMap<(String, String, u32), Option<(f32, f32)>>>> =
+    Lazy::new(|| Mutex::new(std::collections::HashMap::new()));
+
 /// Ink bounds of `text` drawn at `size` (top, bottom relative to the baseline; y grows downward).
 pub fn ink_bounds(text: &str, lang: &str, size: f32) -> Option<(f32, f32)> {
+    let key = (text.to_string(), lang.to_string(), size.to_bits());
+    if text.chars().count() <= 6 {
+        if let Some(hit) = INK_BOUNDS_CACHE.lock().unwrap().get(&key).copied() {
+            return hit;
+        }
+    }
     let l = layout(text, lang, 1.0e6, size, size * NATURAL, Al::Left, false);
     let base = l.buf.layout_runs().next().map(|r| r.line_y)?;
     let mut g = FONTS.lock().unwrap(); let f = &mut *g;
@@ -125,8 +147,12 @@ pub fn ink_bounds(text: &str, lang: &str, size: f32) -> Option<(f32, f32)> {
     l.buf.draw(&mut f.fs, &mut f.cache, Color::rgb(0, 0, 0), |_x, y, _w, h, c| {
         if c.a() > 40 { top = top.min(y); bot = bot.max(y + h as i32); }
     });
-    if top == i32::MAX { return None; }
-    Some((top as f32 - base, bot as f32 - base))
+    let res = if top == i32::MAX { None } else { Some((top as f32 - base, bot as f32 - base)) };
+    if text.chars().count() <= 6 {
+        let mut cache = INK_BOUNDS_CACHE.lock().unwrap();
+        if cache.len() < 128 { cache.insert(key, res); }
+    }
+    res
 }
 
 /// Draws a laid-out paragraph with its top-left at (x, y) in `img`.

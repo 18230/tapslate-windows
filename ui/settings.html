@@ -18,18 +18,20 @@
   input:focus, select:focus { border-color: var(--accent); box-shadow: 0 0 0 3px rgba(47,107,255,.18); }
   small { display: block; color: var(--muted); margin-top: 4px; }
   h2 { font-size: 12px; font-weight: 600; color: var(--muted); margin: 18px 4px 0; text-transform: uppercase; letter-spacing: .02em; }
-  .actions { display: flex; justify-content: flex-end; align-items: center; gap: 12px; margin-top: 16px; }
-  button { border: 0; border-radius: 8px; padding: 8px 18px; font: inherit; color: #fff; background: var(--accent); }
+  .actions { display: flex; justify-content: flex-end; align-items: center; gap: 10px; margin-top: 16px; }
+  #msg { flex: 1; color: var(--muted); font-size: 12px; } #msg.err { color: #e5484d; } #msg.ok { color: #16a34a; }
+  button { border: 0; border-radius: 8px; padding: 8px 18px; font: inherit; color: #fff; background: var(--accent); cursor: pointer; }
+  button:disabled { opacity: .6; cursor: default; }
   button.ghost { background: transparent; color: var(--accent); border: 1px solid var(--accent); }
-  #msg { color: var(--muted); } #msg.err { color: #e5484d; }
   #shortcut { cursor: pointer; }
-  #capfail { display: none; background: #fdecec; color: #9b1c1c; border: 1px solid #f5b5b5; border-radius: 10px; padding: 12px 14px; margin-top: 8px; }
+  #capfail, #scfail { display: none; background: #fdecec; color: #9b1c1c; border: 1px solid #f5b5b5; border-radius: 10px; padding: 12px 14px; margin-top: 8px; }
   input.sw { width: auto; padding: 0; margin: 0; transform: scale(1.2); accent-color: var(--accent); }
 </style></head>
 <body>
 <header><img src="logo.png" alt=""><div><h1>Tapslate</h1><p id="howto"></p></div></header>
 <main>
   <div id="capfail"><div data-i18n="s_capfail"></div></div>
+  <div id="scfail"><div id="scfail-text"></div></div>
   <div class="card">
     <div class="row"><label data-i18n="s_target"></label><div class="f"><select id="target_lang"></select></div></div>
     <div class="row"><label data-i18n="s_shortcut"></label><div class="f"><input id="shortcut" readonly><small data-i18n="s_shortcut_hint"></small></div></div>
@@ -42,14 +44,19 @@
     <div class="row"><label data-i18n="s_model"></label><div class="f"><input id="model" placeholder="gpt-4o-mini" spellcheck="false"></div></div>
     <div class="row"><label data-i18n="s_key"></label><div class="f"><input id="api_key" type="password" spellcheck="false"><small data-i18n="s_key_hint"></small></div></div>
   </div>
-  <div class="actions"><span id="msg"></span><button id="save" data-i18n="s_save"></button></div>
+  <div class="actions"><span id="msg"></span><button id="test" class="ghost" data-i18n="s_test"></button><button id="save" data-i18n="s_save"></button></div>
 </main>
 <script src="i18n.js"></script>
 <script>
 const $ = id => document.getElementById(id);
 const NAMES = { "en": "English", "zh-Hans": "简体中文", "zh-Hant": "繁體中文", "ja": "日本語", "ko": "한국어", "es": "Español", "fr": "Français", "de": "Deutsch", "pt": "Português", "ru": "Русский", "ar": "العربية", "hi": "हिन्दी", "id": "Bahasa Indonesia", "vi": "Tiếng Việt", "th": "ไทย", "tr": "Türkçe", "it": "Italiano" };
+const KEY_MAP = { Minus: "-", Equal: "=", BracketLeft: "[", BracketRight: "]", Backslash: "\\", Semicolon: ";", Quote: "'", Comma: ",", Period: ".", Slash: "/", Backquote: "`", Space: "Space" };
 let cur;
 function pretty(sc) { return sc.replace(/(Cmd|Command|Super)\+/g, "Win+"); }
+function renderShortcutErr(err) {
+  if (err) { $("scfail").style.display = "block"; $("scfail-text").textContent = t("s_sc_conflict", { k: pretty(cur.shortcut) }); }
+  else { $("scfail").style.display = "none"; }
+}
 (async () => {
   const d = await invoke("get_settings"); cur = d.settings;
   setLocale(d.locale); applyI18n(); document.title = t("s_title");
@@ -60,6 +67,7 @@ function pretty(sc) { return sc.replace(/(Cmd|Command|Super)\+/g, "Win+"); }
   for (const k of ["target_lang", "base_url", "model", "api_key", "ui_lang"]) $(k).value = cur[k] || "";
   $("shortcut").value = pretty(cur.shortcut); $("shortcut").dataset.v = cur.shortcut;
   $("autostart").checked = await invoke("get_autostart");
+  renderShortcutErr(d.shortcut_error);
   if (new URLSearchParams(location.search).get("capfail")) showCaptureError();
 })();
 function showCaptureError() { $("capfail").style.display = "block"; }
@@ -72,13 +80,31 @@ $("shortcut").addEventListener("keydown", e => {
   if (["Shift", "Control", "Alt", "Meta"].includes(e.key)) return;
   const mods = []; if (e.ctrlKey) mods.push("Ctrl"); if (e.altKey) mods.push("Alt"); if (e.shiftKey) mods.push("Shift"); if (e.metaKey) mods.push("Super");
   if (!mods.length) return;
-  const code = e.code.startsWith("Key") ? e.code.slice(3) : e.code.startsWith("Digit") ? e.code.slice(5) : e.code;
+  const code = KEY_MAP[e.code] || (e.code.startsWith("Key") ? e.code.slice(3) : e.code.startsWith("Digit") ? e.code.slice(5) : e.code);
   const v = mods.join("+") + "+" + code; $("shortcut").dataset.v = v; $("shortcut").value = pretty(v);
 });
+function errText(e) {
+  if (e === "llm_config") return t("err_llm_config");
+  if (e.includes("auth")) return t("err_auth");
+  if (e.includes("rate")) return t("err_rate");
+  if (/http 5\d\d|server/.test(e)) return t("err_server");
+  if (e.startsWith("network")) return t("err_network");
+  return t("err_generic", { e });
+}
+$("test").onclick = async () => {
+  $("test").disabled = true; $("msg").className = ""; $("msg").textContent = t("s_testing");
+  try {
+    await invoke("test_llm", { baseUrl: $("base_url").value.trim(), model: $("model").value.trim(), apiKey: $("api_key").value.trim() });
+    $("msg").className = "ok"; $("msg").textContent = t("s_test_ok");
+  } catch (e) {
+    $("msg").className = "err"; $("msg").textContent = errText(String(e));
+  } finally { $("test").disabled = false; }
+};
 $("save").onclick = async () => {
   const s = { ...cur, target_lang: $("target_lang").value, base_url: $("base_url").value.trim(), model: $("model").value.trim(), api_key: $("api_key").value.trim(), shortcut: $("shortcut").dataset.v, ui_lang: $("ui_lang").value };
-  try { await invoke("save_settings", { settings: s }); cur = s; $("msg").className = ""; $("msg").textContent = t("s_saved");
-    if (s.ui_lang !== "auto" || true) { const d = await invoke("get_settings"); setLocale(d.locale); applyI18n(); $("howto").textContent = t("s_howto", { k: pretty(cur.shortcut) }); }
+  try { await invoke("save_settings", { settings: s }); cur = s; $("msg").className = "ok"; $("msg").textContent = t("s_saved");
+    const d = await invoke("get_settings"); setLocale(d.locale); applyI18n(); $("howto").textContent = t("s_howto", { k: pretty(cur.shortcut) });
+    renderShortcutErr(d.shortcut_error);
   } catch (e) { $("msg").className = "err"; $("msg").textContent = String(e); }
 };
 </script>

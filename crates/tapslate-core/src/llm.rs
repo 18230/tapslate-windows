@@ -34,6 +34,32 @@ impl std::error::Error for LlmError {}
 
 const MAX_ITEMS: usize = 200;
 const MAX_CHARS: usize = 9000;
+const MAX_VISION_H: i32 = 5800;
+
+static AGENT_TEXT: Lazy<ureq::Agent> = Lazy::new(|| {
+    ureq::Agent::config_builder()
+        .timeout_connect(Some(Duration::from_secs(15)))
+        .timeout_global(Some(Duration::from_secs(60)))
+        .http_status_as_error(false)
+        .build()
+        .into()
+});
+static AGENT_VISION: Lazy<ureq::Agent> = Lazy::new(|| {
+    ureq::Agent::config_builder()
+        .timeout_connect(Some(Duration::from_secs(15)))
+        .timeout_global(Some(Duration::from_secs(90)))
+        .http_status_as_error(false)
+        .build()
+        .into()
+});
+static AGENT_TEST: Lazy<ureq::Agent> = Lazy::new(|| {
+    ureq::Agent::config_builder()
+        .timeout_connect(Some(Duration::from_secs(10)))
+        .timeout_global(Some(Duration::from_secs(20)))
+        .http_status_as_error(false)
+        .build()
+        .into()
+});
 
 pub struct Vision { pub jpeg: Vec<u8> }
 
@@ -50,17 +76,21 @@ Output ONLY a JSON object with exactly the same ids, each mapped to its translat
 
 fn vision_prompt(lang: &str) -> String { system_prompt(lang) + "\n" + &format!(r#"IMPORTANT: this screen is in a script the OCR cannot read (for example Russian, Ukrainian, Greek, Thai or Hebrew), so the OCR values are garbled; use them only as a hint of length. The attached image is a list of strips cut from the screenshot: the strip tagged with a red label [N] holds the real text of id N. For each id, read the text in strip [N] (all of its lines), then translate that text completely into {lang}. If strip [N] holds an icon, logo or picture rather than text, return the id's value unchanged. A "$" right before letters or digits (a cashtag or a price such as $BTC or $5) is a dollar sign: keep it as "$" in both src and t, never read it as the letter "S". Leave arrows, chevrons, dots and toggles out of both src and t. Consecutive strips are often the wrapped lines of ONE title or sentence: translate the whole sentence once and split the translation across those ids in order, so that reading them in sequence gives the correct translation with nothing repeated. Output a JSON object mapping each id to {{"src": the text you read in strip [N], "t": its translation into {lang}}}. The "t" value must be in {lang}, never in the source language. A word cut off at the right edge of the screen (a link such as "Узнать боль…") is a truncated UI word: complete it from context ("Узнать больше" = learn more) before translating, never translate the fragment literally."#) }
 
+fn strip_geometry(b0: &Rect, src_w: i32, src_h: i32) -> (Rect, f32, i32) {
+    let (line_h, tag_w, max_w) = (26f32, 66i32, 900i32);
+    let pad = ((b0.h().min(80) as f32 * 0.12) as i32).max(2);
+    let b = Rect::new((b0.l - pad).max(0), (b0.t - pad).max(0), (b0.r + pad).min(src_w), (b0.b + pad).min(src_h));
+    let lines = (b0.h() as f32 / (b0.h() as f32).min(80.0)).max(1.0);
+    let mut k = line_h * lines / b.h().max(1) as f32;
+    if b.w() as f32 * k > (max_w - tag_w) as f32 { k = (max_w - tag_w) as f32 / b.w() as f32; }
+    (b, k, (line_h as i32).max((b.h() as f32 * k) as i32))
+}
+
 /// One image listing every box as its own numbered strip: 26 px lines, 900 px wide, grey JPEG q60.
 pub fn vision(src: &RgbaImage, boxes: &[Rect]) -> Vision {
-    let (line_h, tag_w, max_w, gap) = (26f32, 66i32, 900i32, 7i32);
-    let crops: Vec<(Rect, f32, i32)> = boxes.iter().map(|b0| {
-        let pad = ((b0.h().min(80) as f32 * 0.12) as i32).max(2);
-        let b = Rect::new((b0.l - pad).max(0), (b0.t - pad).max(0), (b0.r + pad).min(src.width() as i32), (b0.b + pad).min(src.height() as i32));
-        let lines = (b0.h() as f32 / (b0.h() as f32).min(80.0)).max(1.0);
-        let mut k = line_h * lines / b.h().max(1) as f32;
-        if b.w() as f32 * k > (max_w - tag_w) as f32 { k = (max_w - tag_w) as f32 / b.w() as f32; }
-        (b, k, (line_h as i32).max((b.h() as f32 * k) as i32))
-    }).collect();
+    let (tag_w, max_w, gap) = (66i32, 900i32, 7i32);
+    let (sw, sh) = (src.width() as i32, src.height() as i32);
+    let crops: Vec<(Rect, f32, i32)> = boxes.iter().map(|b0| strip_geometry(b0, sw, sh)).collect();
     let total = (crops.iter().map(|c| c.2 + gap).sum::<i32>() + gap).min(6000);
     // Composed in RGB (red tags), then greyscaled: the tags stay a darker grey block with white digits.
     let mut out = RgbaImage::from_pixel(max_w as u32, total as u32, image::Rgba([128, 128, 128, 255]));
@@ -87,20 +117,67 @@ pub struct Translation { pub texts: Vec<String>, pub sources: Vec<String> }
 /// Translates `texts` into `lang_name` (English name of the target language). `limits`: "_max" per item (0 = none).
 pub fn english_name_of(code: &str) -> &'static str { crate::langs::english_name(code) }
 
-pub fn translate(texts: &[String], lang_name: &str, cfg: &LlmConfig, vision: Option<&Vision>, limits: Option<&[usize]>, cancel: &dyn crate::ocr::Cancel) -> Result<Translation> {
+fn endpoint_url(base_url: &str) -> String {
+    let base = base_url.trim().trim_end_matches('/');
+    if base.ends_with("/chat/completions") { base.to_string() } else { format!("{base}/chat/completions") }
+}
+
+/// Sends a lightweight chat completion request to verify endpoint URL, model, and API key.
+pub fn test_connection(cfg: &LlmConfig) -> Result<()> {
     if !cfg.is_complete() { return Err(LlmError { msg: "llm_config".into(), fatal: true }.into()); }
-    let base = cfg.base_url.trim().trim_end_matches('/');
-    let url = if base.ends_with("/chat/completions") { base.to_string() } else { format!("{base}/chat/completions") };
-    let mut chunks: Vec<std::ops::Range<usize>> = vec![]; let (mut start, mut chars) = (0, 0);
+    let url = endpoint_url(&cfg.base_url);
+    let body = json!({
+        "model": cfg.model.trim(),
+        "temperature": 0,
+        "max_tokens": 4,
+        "stream": false,
+        "messages": [{"role": "user", "content": "Reply with OK."}]
+    });
+    let mut resp = AGENT_TEST
+        .post(&url)
+        .header("Authorization", &format!("Bearer {}", cfg.api_key.trim()))
+        .send_json(&body)
+        .map_err(|e| LlmError { msg: format!("network: {e}"), fatal: false })?;
+    let code = resp.status().as_u16();
+    let text = resp.body_mut().with_config().limit(2 << 20).read_to_string()
+        .map_err(|e| LlmError { msg: format!("network: {e}"), fatal: false })?;
+    if !(200..300).contains(&code) {
+        let hint = match code { 401 | 403 => "auth", 404 => "not_found", 429 => "rate", 500..=599 => "server", _ => "" };
+        return Err(LlmError { msg: format!("http {code} {hint}"), fatal: true }.into());
+    }
+    let root: Value = serde_json::from_str(&text).map_err(|_| anyhow!("bad model output"))?;
+    root.pointer("/choices/0/message").ok_or_else(|| anyhow!("empty"))?;
+    Ok(())
+}
+
+pub fn translate(texts: &[String], lang_name: &str, cfg: &LlmConfig, vision_src: Option<(&RgbaImage, &[Rect])>, limits: Option<&[usize]>, cancel: &dyn crate::ocr::Cancel) -> Result<Translation> {
+    if !cfg.is_complete() { return Err(LlmError { msg: "llm_config".into(), fatal: true }.into()); }
+    let url = endpoint_url(&cfg.base_url);
+    let gap = 7i32;
+    let strip_hs: Option<Vec<i32>> = vision_src.map(|(src, boxes)| {
+        let (sw, sh) = (src.width() as i32, src.height() as i32);
+        boxes.iter().map(|b| strip_geometry(b, sw, sh).2 + gap).collect()
+    });
+    let mut chunks: Vec<std::ops::Range<usize>> = vec![];
+    let (mut start, mut chars, mut vis_h) = (0usize, 0usize, gap);
     for (i, t) in texts.iter().enumerate() {
-        if i > start && (i - start >= MAX_ITEMS || chars + t.len() > MAX_CHARS) { chunks.push(start..i); start = i; chars = 0; }
+        let sh = strip_hs.as_ref().and_then(|v| v.get(i).copied()).unwrap_or(0);
+        let over_vis = strip_hs.is_some() && i > start && vis_h + sh > MAX_VISION_H;
+        if i > start && (i - start >= MAX_ITEMS || chars + t.len() > MAX_CHARS || over_vis) {
+            chunks.push(start..i);
+            start = i;
+            chars = 0;
+            vis_h = gap;
+        }
         chars += t.len();
+        vis_h += sh;
     }
     chunks.push(start..texts.len());
     let results: Vec<Result<Vec<(String, String)>>> = std::thread::scope(|s| {
         let hs: Vec<_> = chunks.iter().map(|r| { let url = &url; s.spawn(move || {
             let lim = limits.map(|l| &l[r.clone()]);
-            call_with_retry(url, cfg, lang_name, &texts[r.clone()], vision, lim, cancel)
+            let vis = vision_src.map(|(src, boxes)| vision(src, &boxes[r.clone()]));
+            call_with_retry(url, cfg, lang_name, &texts[r.clone()], vis.as_ref(), lim, cancel)
         }) }).collect();
         hs.into_iter().map(|h| h.join().unwrap_or_else(|_| Err(anyhow!("thread")))).collect()
     });
@@ -110,19 +187,36 @@ pub fn translate(texts: &[String], lang_name: &str, cfg: &LlmConfig, vision: Opt
     Ok(out)
 }
 
-fn call_with_retry(url: &str, cfg: &LlmConfig, lang: &str, items: &[String], vision: Option<&Vision>, limits: Option<&[usize]>, cancel: &dyn crate::ocr::Cancel) -> Result<Vec<(String, String)>> {
-    match call(url, cfg, lang, items, vision, limits, cancel) {
-        Ok(v) => Ok(v),
-        Err(e) => {
-            if e.downcast_ref::<crate::ocr::Cancelled>().is_some() || e.downcast_ref::<LlmError>().map_or(false, |x| x.fatal) { return Err(e); }
-            std::thread::sleep(Duration::from_millis(400));
-            call(url, cfg, lang, items, vision, limits, cancel)
-        }
+fn sleep_cancellable(ms: u64, cancel: &dyn crate::ocr::Cancel) -> Result<()> {
+    let mut left = ms;
+    while left > 0 {
+        crate::ocr::check(cancel)?;
+        let step = left.min(100);
+        std::thread::sleep(Duration::from_millis(step));
+        left -= step;
     }
+    crate::ocr::check(cancel)
 }
 
-fn call(url: &str, cfg: &LlmConfig, lang: &str, items: &[String], vision: Option<&Vision>, limits: Option<&[usize]>, cancel: &dyn crate::ocr::Cancel) -> Result<Vec<(String, String)>> {
-    crate::ocr::check(cancel)?;
+fn call_with_retry(url: &str, cfg: &LlmConfig, lang: &str, items: &[String], vision: Option<&Vision>, limits: Option<&[usize]>, cancel: &dyn crate::ocr::Cancel) -> Result<Vec<(String, String)>> {
+    let mut delay_ms = 500u64;
+    for attempt in 0..3 {
+        match call(url, cfg, lang, items, vision, limits, cancel) {
+            Ok(v) => return Ok(v),
+            Err((e, retry_after_ms)) => {
+                if attempt == 2 || e.downcast_ref::<crate::ocr::Cancelled>().is_some() || e.downcast_ref::<LlmError>().map_or(false, |x| x.fatal) {
+                    return Err(e);
+                }
+                sleep_cancellable(retry_after_ms.unwrap_or(delay_ms), cancel)?;
+                delay_ms = (delay_ms * 2).min(3000);
+            }
+        }
+    }
+    unreachable!()
+}
+
+fn call(url: &str, cfg: &LlmConfig, lang: &str, items: &[String], vision: Option<&Vision>, limits: Option<&[usize]>, cancel: &dyn crate::ocr::Cancel) -> std::result::Result<Vec<(String, String)>, (anyhow::Error, Option<u64>)> {
+    crate::ocr::check(cancel).map_err(|e| (e, None))?;
     let mut obj = Map::new();
     for (i, t) in items.iter().enumerate() { obj.insert((i + 1).to_string(), Value::String(t.clone())); }
     let content = match vision {
@@ -145,23 +239,28 @@ fn call(url: &str, cfg: &LlmConfig, lang: &str, items: &[String], vision: Option
             {"role": "user", "content": content}
         ]
     });
-    let agent: ureq::Agent = ureq::Agent::config_builder()
-        .timeout_connect(Some(Duration::from_secs(15)))
-        .timeout_global(Some(Duration::from_secs(if vision.is_none() { 60 } else { 90 })))
-        .http_status_as_error(false).build().into();
+    let agent = if vision.is_none() { &*AGENT_TEXT } else { &*AGENT_VISION };
     let resp = agent.post(url).header("Authorization", &format!("Bearer {}", cfg.api_key.trim())).send_json(&body);
-    crate::ocr::check(cancel)?;
-    let mut resp = match resp { Ok(r) => r, Err(e) => return Err(LlmError { msg: format!("network: {e}"), fatal: false }.into()) };
+    crate::ocr::check(cancel).map_err(|e| (e, None))?;
+    let mut resp = match resp { Ok(r) => r, Err(e) => return Err((LlmError { msg: format!("network: {e}"), fatal: false }.into(), None)) };
     let code = resp.status().as_u16();
-    let text = resp.body_mut().with_config().limit(20 << 20).read_to_string().map_err(|e| LlmError { msg: format!("network: {e}"), fatal: false })?;
+    let retry_after = resp.headers().get("retry-after").and_then(|v| v.to_str().ok()).and_then(|s| s.trim().parse::<u64>().ok()).map(|s| (s.clamp(1, 5)) * 1000);
+    let text = resp.body_mut().with_config().limit(20 << 20).read_to_string().map_err(|e| (LlmError { msg: format!("network: {e}"), fatal: false }.into(), None))?;
     if !(200..300).contains(&code) {
-        let hint = match code { 401 | 403 => "auth", 404 => "not_found", 429 => "rate", 500..=599 => "server", _ => "" };
-        return Err(LlmError { msg: format!("http {code} {hint}"), fatal: true }.into());
+        let (hint, fatal) = match code {
+            401 | 403 => ("auth", true),
+            404 => ("not_found", true),
+            429 => ("rate", false),
+            500..=599 => ("server", false),
+            _ => ("", true),
+        };
+        return Err((LlmError { msg: format!("http {code} {hint}"), fatal }.into(), retry_after));
     }
-    parse(&text, items)
+    parse(&text, items).map_err(|e| (e, None))
 }
 
 static THINK: Lazy<Regex> = Lazy::new(|| Regex::new(r"(?s)<think>.*?</think>").unwrap());
+static FENCE: Lazy<Regex> = Lazy::new(|| Regex::new(r"(?s)^```(?:json)?\s*|\s*```$").unwrap());
 static LOOSE: Lazy<Regex> = Lazy::new(|| Regex::new(r#""(\d+)"\s*:\s*\{\s*"src"\s*:\s*"((?:[^"\\]|\\.)*)"\s*,\s*"t"\s*:\s*"((?:[^"\\]|\\.)*)""#).unwrap());
 
 /// Pulls the model's text out of the response and maps ids back to items. Returns (translation, source read by vision).
@@ -174,6 +273,7 @@ pub fn parse(response: &str, items: &[String]) -> Result<Vec<(String, String)>> 
         _ => String::new(),
     };
     content = THINK.replace_all(&content, "").trim().to_string();
+    content = FENCE.replace_all(&content, "").trim().to_string();
     let (s, e) = (content.find('{'), content.rfind('}'));
     let obj: Option<Map<String, Value>> = match (s, e) { (Some(s), Some(e)) if e > s => serde_json::from_str(&content[s..=e]).ok(), _ => None };
     let un = |x: &str| serde_json::from_str::<String>(&format!("\"{x}\"")).unwrap_or_else(|_| x.to_string());
@@ -188,4 +288,41 @@ pub fn parse(response: &str, items: &[String]) -> Result<Vec<(String, String)>> 
         };
         if t.trim().is_empty() { (it.clone(), String::new()) } else { (t, src) }
     }).collect())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn config_completeness_and_url() {
+        let mut c = LlmConfig::default();
+        assert!(!c.is_complete());
+        c.base_url = "https://api.example.com/v1/".into();
+        c.api_key = "sk-test".into();
+        c.model = "gpt-4o-mini".into();
+        assert!(c.is_complete());
+        assert_eq!(endpoint_url(&c.base_url), "https://api.example.com/v1/chat/completions");
+        assert_eq!(endpoint_url("https://api.example.com/v1/chat/completions"), "https://api.example.com/v1/chat/completions");
+    }
+
+    #[test]
+    fn parse_handles_think_fences_and_fallback() {
+        let items = vec!["Hello".into(), "World".into(), "Keep".into()];
+        let resp = serde_json::json!({
+            "choices": [{"message": {"content": "<think>reasoning</think>\n```json\n{\"1\": \"你好\", \"2\": \"\"}\n```"}}]
+        }).to_string();
+        let out = parse(&resp, &items).unwrap();
+        assert_eq!(out, vec![("你好".into(), "".into()), ("World".into(), "".into()), ("Keep".into(), "".into())]);
+    }
+
+    #[test]
+    fn parse_handles_vision_and_loose() {
+        let items = vec!["xxx".into(), "yyy".into()];
+        let resp = serde_json::json!({
+            "choices": [{"message": {"content": r#"{"1": {"src": "مرحبا", "t": "你好"}, "2": {"src": "شكرا", "t": "谢谢""#}}]
+        }).to_string();
+        let out = parse(&resp, &items).unwrap();
+        assert_eq!(out, vec![("你好".into(), "مرحبا".into()), ("谢谢".into(), "شكرا".into())]);
+    }
 }

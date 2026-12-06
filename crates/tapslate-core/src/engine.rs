@@ -207,3 +207,16 @@ pub fn ink_color(bmp: &RgbaImage, b: &Rect) -> u32 {
     let mut y = t; while y <= bt { let mut x = l; while x <= r { let c = px(bmp, x, y); if dist(c, bg) > 90 { *counts.entry(c & 0xE0E0E0).or_insert(0) += 1; } x += sx; } y += sy; }
     0xFF00_0000 | counts.into_iter().max_by_key(|(k, v)| (*v, *k)).map(|(k, _)| k).unwrap_or(0)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn strip_marks_cleans_ui_chrome_and_keeps_dates() {
+        assert_eq!(strip_marks("已关闭〉"), "已关闭");
+        assert_eq!(strip_marks("|暗色模式"), "暗色模式");
+        assert_eq!(strip_marks("Q搜索内容"), "搜索内容");
+        assert_eq!(strip_marks("3月15日"), "3月15日");
+    }
+}

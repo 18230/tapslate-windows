@@ -63,6 +63,8 @@ fn batch_n() -> usize { env_num("TAPSLATE_BATCH", 4) }
 pub struct Ocr {
     models: Models,
     sessions: Mutex<HashMap<String, Sess>>,
+    /// Serializes loading per model name so concurrent callers don't load duplicate weights into RAM.
+    load_locks: Mutex<HashMap<String, Arc<Mutex<()>>>>,
     /// Recognitions in flight, and when the last one ended: sessions are dropped after an idle spell.
     busy: AtomicUsize,
     last_used: Mutex<Instant>,
@@ -84,32 +86,67 @@ pub fn check(c: &dyn Cancel) -> Result<()> { if c.cancelled() { Err(Cancelled.in
 
 impl Ocr {
     pub fn new(models: Models) -> Self {
-        Ocr { models, sessions: Mutex::new(HashMap::new()), busy: AtomicUsize::new(0), last_used: Mutex::new(Instant::now()), dicts: Mutex::new(HashMap::new()), last_script: Mutex::new(None), det_limit: std::env::var("TAPSLATE_DET_LIMIT").ok().and_then(|v| v.parse().ok()).unwrap_or(1600), last_timing: Mutex::new(String::new()) }
+        Ocr {
+            models,
+            sessions: Mutex::new(HashMap::new()),
+            load_locks: Mutex::new(HashMap::new()),
+            busy: AtomicUsize::new(0),
+            last_used: Mutex::new(Instant::now()),
+            dicts: Mutex::new(HashMap::new()),
+            last_script: Mutex::new(None),
+            det_limit: std::env::var("TAPSLATE_DET_LIMIT").ok().and_then(|v| v.parse().ok()).unwrap_or(1600),
+            last_timing: Mutex::new(String::new()),
+        }
     }
 
     fn path(&self, name: &str) -> PathBuf {
         match name { "det" => self.models.det.clone(), "rec_main" => self.models.main.clone(), n => self.models.dir.join(format!("{n}.onnx")) }
     }
 
-    /// The shared session of model `name`, loaded on first use.
+    /// The shared session of model `name`, loaded on first use (serialized per model name).
     fn session(&self, name: &str) -> Result<Sess> {
+        if let Some(s) = self.sessions.lock().unwrap().get(name) { return Ok(s.clone()); }
+        let gate = self.load_locks.lock().unwrap().entry(name.into()).or_insert_with(|| Arc::new(Mutex::new(()))).clone();
+        let _guard = gate.lock().unwrap();
         if let Some(s) = self.sessions.lock().unwrap().get(name) { return Ok(s.clone()); }
         let threads = if name == "det" { det_threads() } else { rec_threads() };
         let s = build_session(&self.path(name), threads).map_err(|e| anyhow!("load {name}: {e}"))?;
         let s = Arc::new(Shared(std::cell::UnsafeCell::new(s)));
-        // Two threads may race to load the same model: keep whichever landed first.
-        Ok(self.sessions.lock().unwrap().entry(name.into()).or_insert(s).clone())
+        self.sessions.lock().unwrap().insert(name.into(), s.clone());
+        Ok(s)
     }
 
     /// Drops every loaded model when nothing has run for `idle`; returns true when something was freed.
     /// Reloading det + rec_main costs ~0.2 s on an M4, so it is done again lazily on the next scan.
     pub fn unload_if_idle(&self, idle: Duration) -> bool {
         if self.busy.load(Ordering::SeqCst) > 0 || self.last_used.lock().unwrap().elapsed() < idle { return false; }
-        self.unload()
+        let mut m = self.sessions.lock().unwrap();
+        if self.busy.load(Ordering::SeqCst) > 0 || self.last_used.lock().unwrap().elapsed() < idle { return false; }
+        let had = !m.is_empty();
+        m.clear();
+        m.shrink_to_fit();
+        drop(m);
+        let mut d = self.dicts.lock().unwrap();
+        d.clear();
+        d.shrink_to_fit();
+        let mut l = self.load_locks.lock().unwrap();
+        l.clear();
+        l.shrink_to_fit();
+        had
     }
     pub fn unload(&self) -> bool {
         let mut m = self.sessions.lock().unwrap();
-        let had = !m.is_empty(); m.clear(); self.dicts.lock().unwrap().clear(); had
+        let had = !m.is_empty();
+        m.clear();
+        m.shrink_to_fit();
+        drop(m);
+        let mut d = self.dicts.lock().unwrap();
+        d.clear();
+        d.shrink_to_fit();
+        let mut l = self.load_locks.lock().unwrap();
+        l.clear();
+        l.shrink_to_fit();
+        had
     }
     pub fn loaded(&self) -> usize { self.sessions.lock().unwrap().len() }
 
@@ -243,11 +280,12 @@ impl Ocr {
         let small = image::imageops::resize(img, w, h, FilterType::Triangle);
         let plane = (w * h) as usize;
         let mut arr = vec![0f32; 3 * plane];
-        for (i, p) in small.pixels().enumerate() {
-            let [r, g, b, _] = p.0;
-            arr[i] = ((b as f32 / 255.0) - 0.485) / 0.229;
-            arr[plane + i] = ((g as f32 / 255.0) - 0.456) / 0.224;
-            arr[2 * plane + i] = ((r as f32 / 255.0) - 0.406) / 0.225;
+        let (p0, rest) = arr.split_at_mut(plane);
+        let (p1, p2) = rest.split_at_mut(plane);
+        for (i, p) in small.as_raw().chunks_exact(4).enumerate() {
+            p0[i] = ((p[2] as f32 / 255.0) - 0.485) / 0.229;
+            p1[i] = ((p[1] as f32 / 255.0) - 0.456) / 0.224;
+            p2[i] = ((p[0] as f32 / 255.0) - 0.406) / 0.225;
         }
         let prob: Vec<f32> = {
             let sess = self.session("det")?; let sess = sess.get();
@@ -319,13 +357,20 @@ fn run_batch(sess: &Sess, crops: &[RgbaImage], idx: &[usize], chars: &[String]) 
     let plane = 48 * mw;
     let mut arr = vec![0f32; idx.len() * 3 * plane];
     for (j, &i) in idx.iter().enumerate() {
-        let c = &crops[i]; let cw = c.width() as usize; let base = j * 3 * plane;
-        for y in 0..48usize { for x in 0..cw {
-            let p = c.get_pixel(x as u32, y as u32).0; let o = y * mw + x;
-            arr[base + o] = p[2] as f32 / 127.5 - 1.0;
-            arr[base + plane + o] = p[1] as f32 / 127.5 - 1.0;
-            arr[base + 2 * plane + o] = p[0] as f32 / 127.5 - 1.0;
-        } }
+        let c = &crops[i];
+        let cw = c.width() as usize;
+        let raw = c.as_raw();
+        let base = j * 3 * plane;
+        for y in 0..48usize {
+            let row = &raw[y * cw * 4..(y + 1) * cw * 4];
+            let dst = y * mw;
+            for (x, p) in row.chunks_exact(4).enumerate() {
+                let o = dst + x;
+                arr[base + o] = p[2] as f32 / 127.5 - 1.0;
+                arr[base + plane + o] = p[1] as f32 / 127.5 - 1.0;
+                arr[base + 2 * plane + o] = p[0] as f32 / 127.5 - 1.0;
+            }
+        }
     }
     let x = Tensor::from_array(([idx.len(), 3, 48, mw], arr))?;
     let s = sess.get();
@@ -372,4 +417,19 @@ pub fn quality(text: &str, score: f32, bx: &Rect) -> f64 {
     let expect = bx.w() as f64 / bx.h().max(1) as f64 * 0.6;
     let cover = (chars as f64 / expect.max(1.0)).min(1.0);
     score as f64 * good * cover
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn quality_and_looks_bad_heuristics() {
+        let b = Rect::new(0, 0, 200, 20);
+        assert!(looks_bad("", 0.9, &b));
+        assert!(looks_bad("!!!???", 0.9, &b));
+        assert!(!looks_bad("Settings menu", 0.95, &b));
+        assert!(quality("Settings menu", 0.95, &b) > quality("...", 0.95, &b));
+        assert_eq!(clip(&Rect::new(10, 10, 500, 30)), Rect::new(10, 10, 210, 30));
+    }
 }

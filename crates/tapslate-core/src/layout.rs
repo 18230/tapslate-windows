@@ -84,3 +84,38 @@ fn continues(p: &Para, l: &OcrLine) -> bool {
     if matches!(end, '.' | '。' | ':' | '：') && first.is_uppercase() && (prev.bx.r as f32) < pb.r as f32 - 1.5 * h { return false; }
     true
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn line(text: &str, l: i32, t: i32, r: i32, b: i32) -> OcrLine {
+        OcrLine { text: text.into(), bx: Rect::new(l, t, r, b), block: 0, confidence: 0.99, ink: 0xFF000000 }
+    }
+
+    #[test]
+    fn join_cjk_latin_and_hyphenation() {
+        assert_eq!(join(&["你好", "世界"]), "你好世界");
+        assert_eq!(join(&["Hello", "world"]), "Hello world");
+        assert_eq!(join(&["trans-", "lation"]), "translation");
+    }
+
+    #[test]
+    fn rtl_detection() {
+        assert!(is_rtl("مرحبا بكم"));
+        assert!(!is_rtl("Hello world"));
+    }
+
+    #[test]
+    fn group_merges_wrapped_lines_and_splits_distant() {
+        let lines = vec![
+            line("First line of a long", 10, 10, 310, 30),
+            line("paragraph that wraps.", 10, 34, 240, 54),
+            line("Separate block", 10, 150, 200, 170),
+        ];
+        let paras = group(&lines, false);
+        assert_eq!(paras.len(), 2);
+        assert_eq!(paras[0].text(), "First line of a long paragraph that wraps.");
+        assert_eq!(paras[1].text(), "Separate block");
+    }
+}

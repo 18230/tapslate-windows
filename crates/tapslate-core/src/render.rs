@@ -47,6 +47,7 @@ fn ink_h(s: &str, lang: &str) -> f32 { text::ink_bounds(s, lang, 100.0).map(|(a,
 
 pub fn render(src: &RgbaImage, paras: &mut [Para], translations: &[String], lang: &str) -> Rendered {
     let mut out = src.clone();
+    if paras.is_empty() { return Rendered { image: out, log: vec![] }; }
     snap_columns(paras);
     for p in paras.iter_mut() { p.reflow_left = None; }
     let flow: Vec<usize> = (0..paras.len()).filter(|&i| {
@@ -212,7 +213,8 @@ fn harmonized_line_heights(lh_in: &[f32], paras: &[Para], ink: &[u32]) -> Vec<f3
     let mut out = vec![0f32; lh.len()]; let mut i = 0;
     while i < order.len() {
         let mut j = i; while j + 1 < order.len() && lh[order[j + 1]] <= lh[order[i]] * 1.12 { j += 1; }
-        let med = lh[order[(i + j + 1) / 2].min(order[j])]; let g: Vec<f32> = (i..=j).map(|k| lh[order[k]]).collect(); let med = { let _ = med; g[g.len() / 2] };
+        let g: Vec<f32> = (i..=j).map(|k| lh[order[k]]).collect();
+        let med = g[g.len() / 2];
         for k in i..=j { out[order[k]] = med; }
         i = j + 1;
     }

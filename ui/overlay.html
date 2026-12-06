@@ -32,6 +32,7 @@
   #bar .logo::after { content: ""; position: absolute; left: 6px; top: 3.5px; width: 2px; height: 8px; border-radius: 1px; background: #fff; }
   #status { flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 12px; }
   #bar button { padding: 4px 10px; font-size: 12px; }
+  #bar button.active { background: #2F6BFF; }
   #x { width: 26px; padding: 4px 0; font-size: 15px; line-height: 1; }
 </style></head>
 <body>
@@ -39,15 +40,15 @@
   <div id="pill"><span id="hint"></span></div></div>
 <div id="result"><img id="org" draggable="false"><img id="res" draggable="false"></div>
 <div id="bar" data-tauri-drag-region><div class="logo"></div><span id="status" data-tauri-drag-region></span>
-  <button id="copy"></button><button id="x" title="Esc">×</button></div>
+  <button id="orig-btn"></button><button id="copy"></button><button id="x" title="Esc">×</button></div>
 <script src="i18n.js"></script>
 <script>
 const index = +new URLSearchParams(location.search).get("i") || 0;
 const $ = id => document.getElementById(id);
-let state = "idle", start = null, rect = null, result = null, scale = 1;
+let state = "idle", start = null, rect = null, result = null, scale = 1, pinnedOrig = false;
 (async () => {
   setLocale(await invoke("get_locale"));
-  $("hint").textContent = t("hint_select"); $("copy").textContent = t("copy"); $("x").title = t("close") + " (Esc)";
+  $("hint").textContent = t("hint_select"); $("orig-btn").textContent = t("toggle_orig"); $("copy").textContent = t("copy"); $("x").title = t("close") + " (Esc)";
   const img = $("shot");
   img.onload = () => { scale = img.naturalWidth / window.innerWidth; invoke("log", { msg: `overlay ${index} inner=${innerWidth}x${innerHeight} img=${img.naturalWidth}x${img.naturalHeight} dpr=${devicePixelRatio}` }); invoke("overlay_ready"); };
   img.src = ASSET + "shot/" + index + "?" + Date.now();
@@ -65,8 +66,10 @@ $("stage").addEventListener("mousedown", e => {
 });
 window.addEventListener("mousemove", e => {
   if (state !== "drag") return;
-  const x = Math.min(start.x, e.clientX), y = Math.min(start.y, e.clientY);
-  rect = { x, y, w: Math.abs(e.clientX - start.x), h: Math.abs(e.clientY - start.y) };
+  const cx = Math.max(0, Math.min(window.innerWidth, e.clientX));
+  const cy = Math.max(0, Math.min(window.innerHeight, e.clientY));
+  const x = Math.min(start.x, cx), y = Math.min(start.y, cy);
+  rect = { x, y, w: Math.abs(cx - start.x), h: Math.abs(cy - start.y) };
   drawSel(); $("hint").textContent = t("hint_size", { w: Math.round(rect.w * scale), h: Math.round(rect.h * scale) });
 });
 window.addEventListener("mouseup", e => {
@@ -107,23 +110,31 @@ function showError(e) {
 
 async function showResult() {
   const res = $("res"), org = $("org");
-  await new Promise(r => { res.onload = r; res.onerror = r; res.src = ASSET + result.url; });
-  await new Promise(r => { org.onload = r; org.onerror = r; org.src = ASSET + result.orig; });
-  const BAR = 36, minW = 240;
+  await Promise.all([
+    new Promise(r => { res.onload = r; res.onerror = r; res.src = ASSET + result.url; }),
+    new Promise(r => { org.onload = r; org.onerror = r; org.src = ASSET + result.orig; })
+  ]);
+  const BAR = 36, minW = 280;
+  const W = Math.min(window.innerWidth, Math.max(rect.w, minW));
+  const totalH = Math.min(window.innerHeight, rect.h + BAR);
+  const resH = Math.max(1, totalH - BAR);
   const below = rect.y + rect.h + BAR <= window.innerHeight;
-  const W = Math.max(rect.w, minW);
-  const fx = Math.min(rect.x, window.innerWidth - W), fy = below ? rect.y : rect.y - BAR;
+  const fx = Math.max(0, Math.min(rect.x, window.innerWidth - W));
+  const fy = Math.max(0, Math.min(below ? rect.y : rect.y - BAR, window.innerHeight - totalH));
   $("stage").style.display = "none";
-  await invoke("set_frame", { x: fx, y: fy, w: W, h: rect.h + BAR });
-  Object.assign($("result").style, { display: "block", left: (rect.x - fx) + "px", top: (below ? 0 : BAR) + "px", width: rect.w + "px", height: rect.h + "px" });
-  Object.assign($("bar").style, { display: "flex", top: (below ? rect.h : 0) + "px" });
+  $("shot").removeAttribute("src");
+  await invoke("set_frame", { x: fx, y: fy, w: W, h: totalH });
+  const rx = Math.max(0, Math.min(rect.x - fx, W - rect.w));
+  Object.assign($("result").style, { display: "block", left: rx + "px", top: (below ? 0 : BAR) + "px", width: rect.w + "px", height: resH + "px" });
+  Object.assign($("bar").style, { display: "flex", top: (below ? resH : 0) + "px" });
   $("status").textContent = t("hold", { s: (result.total_ms / 1000).toFixed(1) });
   state = "result";
 }
-const peek = on => $("result").classList.toggle("peek", on);
+const peek = on => $("result").classList.toggle("peek", on || pinnedOrig);
 $("result").addEventListener("mousedown", e => { if (e.button === 0) peek(true); });
 window.addEventListener("mouseup", () => peek(false));
 $("result").addEventListener("mouseleave", () => peek(false));
+$("orig-btn").onclick = () => { pinnedOrig = !pinnedOrig; $("orig-btn").classList.toggle("active", pinnedOrig); peek(false); };
 function copy() {
   if (!result) return;
   invoke("copy_text", { text: result.items.map(i => i[1]).join("\n") }).then(() => { $("copy").textContent = t("copied"); setTimeout(() => $("copy").textContent = t("copy"), 1400); });

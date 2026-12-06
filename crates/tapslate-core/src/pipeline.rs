@@ -39,7 +39,8 @@ pub fn translate(ocr: &Ocr, src: &RgbaImage, target: &str, cfg: &LlmConfig, canc
     if paras.is_empty() { return Err(NoText.into()); }
     let ocr_ms = t0.elapsed().as_millis();
     let t1 = Instant::now();
-    let vision = if garbled { Some(llm::vision(src, &paras.iter().map(|p| p.bx()).collect::<Vec<_>>())) } else { None };
+    let boxes: Vec<_> = if garbled { paras.iter().map(|p| p.bx()).collect() } else { vec![] };
+    let vision_src = if garbled { Some((src, boxes.as_slice())) } else { None };
     let cjk_target = target.starts_with("zh") || target.starts_with("ja") || target.starts_with("ko");
     let limits: Vec<usize> = paras.iter().map(|p| {
         let t = p.text();
@@ -50,12 +51,12 @@ pub fn translate(ocr: &Ocr, src: &RgbaImage, target: &str, cfg: &LlmConfig, canc
         }
     }).collect();
     let texts: Vec<String> = paras.iter().map(|p| p.text()).collect();
-    let tr = llm::translate(&texts, llm::english_name_of(target), cfg, vision.as_ref(), Some(&limits), cancel)?;
+    let tr = llm::translate(&texts, llm::english_name_of(target), cfg, vision_src, Some(&limits), cancel)?;
     let llm_ms = t1.elapsed().as_millis();
-    let translations: Vec<String> = if vision.is_none() { tr.texts.clone() } else {
+    let translations: Vec<String> = if !garbled { tr.texts.clone() } else {
         fix_dollar(&tr.texts.iter().map(|t| CHROME.replace_all(t, "").to_string()).collect::<Vec<_>>(), &texts, &tr.sources)
     };
-    if vision.is_some() { for (i, p) in paras.iter_mut().enumerate() { if let Some(s) = tr.sources.get(i) { if !s.trim().is_empty() { p.read_text = Some(s.clone()); } } } }
+    if garbled { for (i, p) in paras.iter_mut().enumerate() { if let Some(s) = tr.sources.get(i) { if !s.trim().is_empty() { p.read_text = Some(s.clone()); } } } }
     check(cancel)?;
     let t2 = Instant::now();
     let r = crate::render::render(src, &mut paras, &translations, target);
@@ -77,4 +78,18 @@ fn fix_dollar(ts: &[String], ocr: &[String], sources: &[String]) -> Vec<String> 
         let w = &c[2]; let whole = format!("S{w}");
         if all.contains(w) && !ocr_words.contains(&whole) { format!("{}${}", &c[1], w) } else { c[0].to_string() }
     }).to_string()).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn fix_dollar_restores_cashtags_safely() {
+        let ts = vec!["Buy SBTC and STOP".into(), "BTC is up".into()];
+        let ocr = vec!["garbled".into(), "STOP".into()];
+        let sources = vec!["BTC".into()];
+        let out = fix_dollar(&ts, &ocr, &sources);
+        assert_eq!(out[0], "Buy $BTC and STOP");
+    }
 }
