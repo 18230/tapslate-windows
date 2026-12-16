@@ -79,9 +79,10 @@ $("shortcut").addEventListener("keydown", e => {
   e.preventDefault();
   if (["Shift", "Control", "Alt", "Meta"].includes(e.key)) return;
   const mods = []; if (e.ctrlKey) mods.push("Ctrl"); if (e.altKey) mods.push("Alt"); if (e.shiftKey) mods.push("Shift"); if (e.metaKey) mods.push("Super");
-  if (!mods.length) return;
+  const fkey = /^F([1-9]|1[0-9]|2[0-4])$/.test(e.code);
+  if (!mods.length && !fkey) return;
   const code = KEY_MAP[e.code] || (e.code.startsWith("Key") ? e.code.slice(3) : e.code.startsWith("Digit") ? e.code.slice(5) : e.code);
-  const v = mods.join("+") + "+" + code; $("shortcut").dataset.v = v; $("shortcut").value = pretty(v);
+  const v = mods.length ? mods.join("+") + "+" + code : code; $("shortcut").dataset.v = v; $("shortcut").value = pretty(v);
 });
 function errText(e) {
   if (e === "llm_config") return t("err_llm_config");
